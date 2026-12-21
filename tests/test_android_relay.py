@@ -1,24 +1,27 @@
-import pytest
 import threading
 import time
+
+import pytest
+
 from tools.android_relay import (
-    start_relay,
-    stop_relay,
-    is_relay_running,
-    is_phone_connected,
-    get_relay_url,
-    set_pairing_code,
-    _auth_is_blocked,
-    _auth_record_failure,
-    _auth_lock,
+    _AUTH_MAX_ATTEMPTS,
+    _SENSITIVE_BODY_KEYS,
     _auth_blocked,
     _auth_failures,
-    _AUTH_MAX_ATTEMPTS,
-    _mask_token,
-    _safe_body_repr,
-    _decode_stream_frame,
+    _auth_is_blocked,
+    _auth_lock,
+    _auth_record_failure,
     _cleanup_phone,
+    _decode_stream_frame,
+    _mask_token,
     _RelayState,
+    _safe_body_repr,
+    get_relay_url,
+    is_phone_connected,
+    is_relay_running,
+    set_pairing_code,
+    start_relay,
+    stop_relay,
 )
 
 
@@ -78,10 +81,26 @@ class TestRelayLifecycle:
     def test_stop_when_not_running(self):
         stop_relay()
 
-    def test_double_start_is_noop(self):
+    def test_double_start_with_same_code_is_noop(self):
+        # Finding #4: only an identical code+port is a no-op.
         start_relay(pairing_code="TEST01", port=19877)
-        start_relay(pairing_code="TEST02", port=19877)
+        start_relay(pairing_code="TEST01", port=19877)
         assert is_relay_running()
+        import tools.android_relay as relay_mod
+
+        assert relay_mod._relay_instance.pairing_code == "TEST01"
+        stop_relay()
+
+    def test_restart_with_new_code_updates_the_live_relay(self):
+        # Finding #4 (with #36): a re-setup with a new code on the same
+        # port must take effect — the old test only asserted the relay was
+        # still running, never which code it expected.
+        start_relay(pairing_code="TEST01", port=19879)
+        start_relay(pairing_code="TEST02", port=19879)
+        assert is_relay_running()
+        import tools.android_relay as relay_mod
+
+        assert relay_mod._relay_instance.pairing_code == "TEST02"
         stop_relay()
 
     def test_is_phone_connected_false(self):
@@ -95,11 +114,62 @@ class TestRelayLifecycle:
         assert url is not None
         assert "localhost" in url
 
-    def test_set_pairing_code(self):
-        set_pairing_code("NEPCODE")
-        start_relay(pairing_code="NEPCODE", port=19878)
-        assert is_relay_running()
+    def test_stop_clears_the_auth_blocklist(self):
+        # Finding #26: blocks lived in module globals, so a stop/start
+        # cycle kept them. A blocked IP must come back clean.
+        import tools.android_relay as relay_mod
+
+        for _ in range(5):
+            relay_mod._auth_record_failure("10.9.9.9")
+        assert relay_mod._auth_is_blocked("10.9.9.9")
         stop_relay()
+        assert not relay_mod._auth_is_blocked("10.9.9.9")
+        assert relay_mod._auth_failures == {}
+        assert relay_mod._auth_blocked == {}
+
+    def test_set_pairing_code_rotates_the_running_relay(self):
+        # Finding #4 (with #36): rotating the code on a live relay must
+        # change what it expects — calling set_pairing_code before start
+        # is a no-op that asserts nothing, so rotate after starting.
+        start_relay(pairing_code="NEPCODE", port=19878)
+        set_pairing_code("NEWC0DE")
+        assert is_relay_running()
+        import tools.android_relay as relay_mod
+
+        assert relay_mod._relay_instance.pairing_code == "NEWC0DE"
+        stop_relay()
+
+
+class TestStartOnATakenPort:
+    PORT = 19887
+
+    def test_start_fails_fast_with_the_cause(self):
+        """A port already held (a systemd relay, another gateway) used to leave
+        start_relay() waiting its full 10 s for a `ready` that never came, then
+        report only "Relay failed to start"."""
+        import socket
+
+        import tools.android_relay as relay_mod
+
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            blocker.bind(("127.0.0.1", self.PORT))
+            blocker.listen(1)
+            started = time.monotonic()
+            with pytest.raises(RuntimeError, match="Relay failed to start") as info:
+                start_relay(pairing_code="TAKEN1", port=self.PORT)
+            elapsed = time.monotonic() - started
+        finally:
+            blocker.close()
+
+        assert elapsed < 5
+        message = str(info.value)
+        assert str(self.PORT) in message
+        # The cause, but not the OSError's bind-address tuple.
+        assert "in use" in message.lower()
+        assert "127.0.0.1" not in message and "('" not in message
+        assert relay_mod._relay_instance is None
+        assert is_relay_running() is False
 
 
 class TestRateLimiting:
@@ -139,6 +209,75 @@ class TestTokenMasking:
         assert _mask_token("") == "****"
 
 
+class TestRelayEnvFileFallback:
+    """Review F5: the relay read ANDROID_RELAY_PORT/HOST/CERT/KEY from os.environ
+    only, while docs/configuration.md lists them in the same ~/.hermes/.env table
+    as the two variables that did fall back. The relay started in-process by
+    android_setup runs inside the gateway, which is exactly the process that does
+    not export .env — the condition the fallback exists for. (The systemd unit in
+    contrib/ uses EnvironmentFile=, so the daemon path was never affected.)
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_cache(self, monkeypatch, tmp_path):
+        import tools.android_relay as relay
+
+        monkeypatch.setattr(relay, "_ENV_FILE_CACHE", None, raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        for key in (
+            "ANDROID_RELAY_PORT",
+            "ANDROID_RELAY_HOST",
+            "ANDROID_RELAY_CERT",
+            "ANDROID_RELAY_KEY",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        self.env_file = tmp_path / ".env"
+        self.relay = relay
+
+    def test_port_from_env_file(self):
+        self.env_file.write_text("ANDROID_RELAY_PORT=9000\n")
+        assert self.relay._relay_port() == 9000
+
+    def test_port_defaults_when_unset(self):
+        assert self.relay._relay_port() == 8766
+
+    def test_host_from_env_file(self):
+        self.env_file.write_text("ANDROID_RELAY_HOST=0.0.0.0\n")
+        assert self.relay._relay_host() == "0.0.0.0"
+
+    def test_host_defaults_when_unset(self):
+        assert self.relay._relay_host() == "localhost"
+
+    def test_os_environ_wins(self, monkeypatch):
+        monkeypatch.setenv("ANDROID_RELAY_PORT", "7000")
+        self.env_file.write_text("ANDROID_RELAY_PORT=9000\n")
+        assert self.relay._relay_port() == 7000
+
+    def test_tls_paths_from_env_file(self, monkeypatch):
+        """A relay configured for TLS in .env must actually serve TLS; returning
+        None here silently downgrades wss:// to ws://."""
+        self.env_file.write_text("ANDROID_RELAY_CERT=/c.pem\nANDROID_RELAY_KEY=/k.pem\n")
+        seen = {}
+
+        def fake_load(self_ctx, certfile, keyfile):
+            seen["cert"] = certfile
+            seen["key"] = keyfile
+
+        import ssl
+
+        monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", fake_load)
+        assert self.relay._ssl_context() is not None
+        assert seen == {"cert": "/c.pem", "key": "/k.pem"}
+
+    def test_tls_stays_off_without_both_paths(self):
+        self.env_file.write_text("ANDROID_RELAY_CERT=/c.pem\n")
+        assert self.relay._ssl_context() is None
+
+    def test_get_relay_url_uses_the_env_file_port(self):
+        self.env_file.write_text("ANDROID_RELAY_PORT=9000\n")
+        assert get_relay_url() == "http://localhost:9000"
+
+
 class TestBodyLogRedaction:
     """Regression: request-body debug logs must not contain PII (AGENTS.md rule:
     strip phone numbers, recipients, location from tool responses/logs)."""
@@ -161,12 +300,104 @@ class TestBodyLogRedaction:
         repr_ = _safe_body_repr({"x": 100, "y": 200})
         assert "100" in repr_ and "200" in repr_
 
+    def test_send_intent_data_uri_redacted(self):
+        """Review L3: android_send_intent sends the URI under `dataUri`, which was
+        not in the redaction set, so a DEBUG body log carried the full number.
+        `extras` being covered did not help — the URI is a sibling field."""
+        repr_ = _safe_body_repr(
+            {
+                "action": "android.intent.action.SENDTO",
+                "dataUri": "smsto:+15551234567",
+            }
+        )
+        assert "+15551234567" not in repr_
+        assert "15551234567" not in repr_
+        # The action itself is not PII and stays readable, or the log is useless.
+        assert "android.intent.action.SENDTO" in repr_
+
+    def test_deep_link_token_in_data_uri_redacted(self):
+        repr_ = _safe_body_repr({"action": "android.intent.action.VIEW", "dataUri": "https://x.example/reset?t=SECRET"})
+        assert "SECRET" not in repr_
+
+    def test_every_pii_payload_key_android_send_intent_can_send_is_redacted(self, monkeypatch):
+        """Guard the guard: derive the payload from the tool itself, so a new
+        field cannot leak by default. Fails until someone classifies it."""
+        from tools import android_tool
+
+        captured = {}
+
+        def fake_post(path, payload):
+            captured.update(payload)
+            return {}
+
+        monkeypatch.setattr(android_tool, "_post", fake_post)
+        android_tool.android_send_intent(
+            "android.intent.action.SENDTO",
+            data_uri="smsto:+15551234567",
+            extras={"k": "v"},
+            package="com.example",
+        )
+
+        # `action` and `packageOverride` name an app/verb, not a person, and stay
+        # readable so the log is still useful for debugging.
+        plain = {"action", "packageOverride"}
+        sent = set(captured)
+        assert sent, "the tool sent no payload — this test is not observing anything"
+        unclassified = sent - set(_SENSITIVE_BODY_KEYS) - plain
+        assert not unclassified, (
+            f"android_send_intent payload keys with no redaction decision: "
+            f"{sorted(unclassified)} — add them to _SENSITIVE_BODY_KEYS, or to `plain` here"
+        )
+
     def test_empty_body(self):
         assert _safe_body_repr({}) == "{}"
 
     def test_truncated_to_200_chars(self):
         repr_ = _safe_body_repr({"key": "v" * 500})
         assert len(repr_) <= 200
+
+
+class TestPhoneMessageLogging:
+    """Malformed phone frames are logged by shape only, never by content.
+
+    A phone message is screen text, SMS, contacts or location; the old warnings
+    logged its first 200 characters, and a JSON array raised instead.
+    """
+
+    SECRET = "+15551234567 meet at 221B Baker St"
+
+    def _log_messages(self, caplog, raw):
+        import asyncio
+        import logging
+
+        from tools.android_relay import _on_phone_message
+
+        state = _RelayState(pairing_code="LOGCDE", port=0)
+
+        async def deliver():
+            state.streams_lock = asyncio.Lock()
+            state.pending_lock = asyncio.Lock()
+            await _on_phone_message(state, raw)
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="android_relay"):
+            asyncio.run(deliver())
+        return [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            SECRET,  # not JSON
+            '{"result": "' + SECRET + '"}',  # object without request_id
+            '["' + SECRET + '"]',  # JSON, but not an object
+        ],
+        ids=["non-json", "missing-request-id", "json-array"],
+    )
+    def test_malformed_frame_logs_no_content(self, caplog, raw):
+        messages = self._log_messages(caplog, raw)
+
+        assert len(messages) == 1
+        assert "+1555" not in messages[0] and "Baker" not in messages[0]
 
 
 class TestWsAuthHeader:
@@ -179,6 +410,7 @@ class TestWsAuthHeader:
 
     def _try_connect(self, headers=None, query=""):
         import asyncio
+
         import aiohttp
 
         async def attempt():
@@ -252,6 +484,7 @@ class TestMicrophoneBinaryStream:
     def test_wav_is_streamed_from_phone_to_http_client(self):
         import asyncio
         import hashlib
+
         import aiohttp
 
         wav = b"RIFF" + (b"\x01\x02" * 64)
@@ -316,6 +549,7 @@ class TestPhoneReplacement:
 
     def test_new_phone_remains_usable_after_replacing_old_socket(self):
         import asyncio
+
         import aiohttp
 
         start_relay(pairing_code=self.CODE, port=self.PORT)
@@ -360,6 +594,71 @@ class TestPhoneReplacement:
         asyncio.run(scenario())
 
 
+class TestUnresponsiveOldPhone:
+    PORT = 19886
+    CODE = "HALFDD"
+
+    def test_half_dead_old_socket_does_not_stall_http(self):
+        """Closing the replaced socket waits for the peer's close frame (up to
+        10 s) and can hang on a half-dead peer. That must not happen under
+        phone_ws_lock, or every HTTP request — and the new phone's read loop —
+        stalls behind it.
+
+        A real half-dead TCP peer is hard to fake portably, so the relay-side
+        socket's close() is replaced with one that hangs until released.
+        """
+        import asyncio
+
+        import aiohttp
+
+        import tools.android_relay as relay_mod
+
+        start_relay(pairing_code=self.CODE, port=self.PORT)
+        state = relay_mod._relay_instance
+        release = threading.Event()
+        close_called = threading.Event()
+
+        async def hanging_close(*args, **kwargs):
+            close_called.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            return True
+
+        async def scenario():
+            headers = {"Authorization": f"Bearer {self.CODE}"}
+            async with aiohttp.ClientSession() as session:
+                old_ws = await session.ws_connect(
+                    f"ws://127.0.0.1:{self.PORT}/ws", headers=headers
+                )
+                for _ in range(200):
+                    if state.phone_ws is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                state.phone_ws.close = hanging_close
+
+                new_ws = await session.ws_connect(
+                    f"ws://127.0.0.1:{self.PORT}/ws", headers=headers
+                )
+                assert await asyncio.to_thread(close_called.wait, 3)
+                request = asyncio.create_task(
+                    session.get(f"http://127.0.0.1:{self.PORT}/ping", headers=headers)
+                )
+                command = await new_ws.receive_json(timeout=3)
+                await new_ws.send_json(
+                    {"request_id": command["request_id"], "status": 200, "result": {"ok": True}}
+                )
+                response = await asyncio.wait_for(request, timeout=3)
+                assert response.status == 200
+                release.set()
+                await new_ws.close()
+                await old_ws.close()
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release.set()
+
+
 class TestMicrophoneBinaryStreamNegative:
     """Negative paths for the binary stream relay (#99).
 
@@ -381,6 +680,7 @@ class TestMicrophoneBinaryStreamNegative:
 
     def _run_stream_scenario(self, phone_play, expect):
         import asyncio
+
         import aiohttp
 
         start_relay(pairing_code=self.CODE, port=self.PORT)
@@ -406,17 +706,6 @@ class TestMicrophoneBinaryStreamNegative:
                 if expect == "status":
                     response = await asyncio.wait_for(download, timeout=2)
                     assert response.status >= 400
-                    await ws.close()
-                    return
-                if expect == "teardown-or-complete":
-                    # Detection happens after the last byte is delivered; the
-                    # client either sees a torn-down body or the full payload.
-                    # Server-side logs are asserted by the caller.
-                    response = await asyncio.wait_for(download, timeout=2)
-                    try:
-                        await asyncio.wait_for(response.read(), timeout=2)
-                    except aiohttp.ClientError:
-                        pass
                     await ws.close()
                     return
                 # expect == "teardown": the client must never see a silent
@@ -478,12 +767,11 @@ class TestMicrophoneBinaryStreamNegative:
                 }
             )
 
-        # The full body has already been streamed when the checksum is
-        # verified, so the HTTP client cannot observe the abort — pin the
-        # server-side detection instead: the relay must log the mismatch and
-        # force-close rather than complete the stream cleanly.
+        # The relay withholds the final chunk until the checksum is verified,
+        # so the client must see a torn-down download, never the full body —
+        # and the relay must log why.
         with caplog.at_level(logging.WARNING, logger="tools.android_relay"):
-            self._run_stream_scenario(phone_play, expect="teardown-or-complete")
+            self._run_stream_scenario(phone_play, expect="teardown")
             # The relay reaches this verdict on its own thread, after the
             # client has returned — wait for it rather than racing it.
             record = _await_log_record(caplog, "checksum mismatch")
@@ -541,10 +829,9 @@ class TestMicrophoneBinaryStreamNegative:
                 }
             )
 
-        # Same shape as the checksum case: the payload is fully delivered
-        # before the end event lies, so pin the server-side detection.
+        # Same as the checksum case: the withheld final chunk is never sent.
         with caplog.at_level(logging.WARNING, logger="tools.android_relay"):
-            self._run_stream_scenario(phone_play, expect="teardown-or-complete")
+            self._run_stream_scenario(phone_play, expect="teardown")
             # As above: the verdict is logged on the relay's own thread.
             record = _await_log_record(caplog, "length does not match")
 
@@ -677,12 +964,13 @@ class TestRouteAllowlist:
         """
         import pathlib
         import re
+
         from tools.android_relay import _ROUTES
 
         doc = pathlib.Path(__file__).resolve().parent.parent / "docs" / "architecture.md"
         line = next(
-            l for l in doc.read_text(encoding="utf-8").splitlines()
-            if "HTTP bridge endpoints (method per path)" in l
+            text for text in doc.read_text(encoding="utf-8").splitlines()
+            if "HTTP bridge endpoints (method per path)" in text
         )
 
         def paths(section, terminator):
@@ -706,6 +994,43 @@ class TestRouteAllowlist:
             f"{sorted(p for p in set(documented) & set(_ROUTES) if documented[p] != _ROUTES[p])}"
         )
 
+    def test_the_bridge_routes_are_exactly_the_allowlist(self):
+        """The phone's real routes and _ROUTES must not drift either.
+
+        The docs test above pins documentation to the allowlist; this pins the
+        allowlist to the code that serves it. CommandDispatcher.dispatch matches
+        `method == "X" && path == "/y"`; /mic_file is the one route handled
+        outside it, in RelayClient (binary stream), with the same shape.
+        """
+        import pathlib
+        import re
+
+        from tools.android_relay import _ROUTES
+
+        kotlin = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / "hermes-android-bridge" / "app" / "src" / "main" / "kotlin"
+            / "com" / "hermesandroid" / "bridge"
+        )
+        pattern = re.compile(r'method\s*==\s*"(GET|POST)"\s*&&\s*path\s*==\s*"([^"]+)"')
+        found: dict[str, set] = {}
+        for rel in ("server/CommandDispatcher.kt", "client/RelayClient.kt"):
+            for method, path in pattern.findall((kotlin / rel).read_text(encoding="utf-8")):
+                found.setdefault(path, set()).add(method)
+        assert len(found) > 30, "route pattern no longer matches the Kotlin source"
+
+        bridge = {
+            path: "BOTH" if methods == {"GET", "POST"} else next(iter(methods))
+            for path, methods in found.items()
+        }
+        assert bridge == _ROUTES, (
+            "CommandDispatcher/RelayClient and the relay allowlist disagree — "
+            f"bridge only: {sorted(set(bridge) - set(_ROUTES))}, "
+            f"allowlisted only: {sorted(set(_ROUTES) - set(bridge))}, "
+            "method mismatches: "
+            f"{sorted(p for p in set(bridge) & set(_ROUTES) if bridge[p] != _ROUTES[p])}"
+        )
+
     def test_the_two_relay_copies_are_byte_identical(self):
         """AGENTS.md requires the plugin copy to track tools/ exactly.
 
@@ -723,3 +1048,259 @@ class TestRouteAllowlist:
             "tools/android_relay.py and hermes-android-plugin/android_relay.py "
             "have drifted; apply the same change to both"
         )
+
+
+class TestPairingCodeRotation:
+    """AUTH-1: rotating the pairing code must take effect on a *running* relay.
+
+    Before the fix `start_relay()` returned early whenever a relay thread was
+    alive, so `set_pairing_code()` was the only way to rotate — and nothing in
+    production called it. Worse, the WebSocket that was already open had been
+    authenticated with the old code at handshake time and kept full device
+    control after "rotation".
+    """
+
+    PORT = 19973
+    OLD = "ABC234"
+    NEW = "XYZ789"
+
+    def _handshake_succeeds(self, code: str) -> bool:
+        import asyncio
+
+        import aiohttp
+
+        async def attempt():
+            async with aiohttp.ClientSession() as session:
+                try:
+                    ws = await session.ws_connect(
+                        f"ws://127.0.0.1:{self.PORT}/ws",
+                        headers={"Authorization": f"Bearer {code}"},
+                    )
+                except aiohttp.WSServerHandshakeError:
+                    return False
+                await ws.close()
+                return True
+
+        return asyncio.run(attempt())
+
+    @staticmethod
+    async def _wait_for_phone(timeout: float = 10.0) -> bool:
+        import asyncio
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if is_phone_connected():
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    def test_set_pairing_code_reaches_a_running_relay(self):
+        import tools.android_relay as relay
+
+        start_relay(pairing_code=self.OLD, port=self.PORT)
+        assert is_relay_running()
+
+        set_pairing_code(self.NEW)
+
+        assert relay._relay_instance is not None
+        assert relay._relay_instance.pairing_code == self.NEW, (
+            "a running relay must pick up the rotated code — start_relay() alone "
+            "is a no-op once the thread is alive"
+        )
+
+    def test_start_relay_alone_rotates_a_running_relay(self):
+        """Finding #4: a re-setup with a new code on the same port updates
+        the live relay — the old silent no-op kept stale credentials, so
+        android_setup succeeded while the relay still expected the old code.
+        set_pairing_code stays the explicit rotation path (it also drops the
+        old-code session); this covers direct start_relay callers."""
+        import tools.android_relay as relay
+
+        start_relay(pairing_code=self.OLD, port=self.PORT)
+        start_relay(pairing_code=self.NEW, port=self.PORT)
+
+        assert relay._relay_instance.pairing_code == self.NEW
+
+    def test_rotation_closes_the_session_authenticated_with_the_old_code(self):
+        import asyncio
+
+        import aiohttp
+
+        start_relay(pairing_code=self.OLD, port=self.PORT)
+
+        async def scenario():
+            async with aiohttp.ClientSession() as session:
+                ws = await session.ws_connect(
+                    f"ws://127.0.0.1:{self.PORT}/ws",
+                    headers={"Authorization": f"Bearer {self.OLD}"},
+                )
+                assert await self._wait_for_phone(), "phone session never registered"
+
+                set_pairing_code(self.NEW)
+
+                msg = await asyncio.wait_for(ws.receive(), timeout=10)
+                assert msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                ), f"the stale session must be dropped, got {msg.type!r}"
+                await ws.close()
+
+        asyncio.run(scenario())
+
+    def test_after_rotation_only_the_new_code_is_accepted(self):
+        import asyncio
+
+        import aiohttp
+
+        start_relay(pairing_code=self.OLD, port=self.PORT)
+
+        async def scenario():
+            async with aiohttp.ClientSession() as session:
+                ws = await session.ws_connect(
+                    f"ws://127.0.0.1:{self.PORT}/ws",
+                    headers={"Authorization": f"Bearer {self.OLD}"},
+                )
+                assert await self._wait_for_phone()
+                set_pairing_code(self.NEW)
+                await asyncio.wait_for(ws.receive(), timeout=10)
+                await ws.close()
+
+        asyncio.run(scenario())
+
+        assert self._handshake_succeeds(self.NEW), "the rotated code must work"
+        assert not self._handshake_succeeds(self.OLD), (
+            "the leaked code must stop working immediately after rotation"
+        )
+
+    def test_re_setting_the_same_code_keeps_the_live_session(self):
+        """Re-running android_setup with an unchanged code must not drop a phone."""
+        import asyncio
+
+        import aiohttp
+
+        start_relay(pairing_code=self.OLD, port=self.PORT)
+
+        async def scenario():
+            async with aiohttp.ClientSession() as session:
+                ws = await session.ws_connect(
+                    f"ws://127.0.0.1:{self.PORT}/ws",
+                    headers={"Authorization": f"Bearer {self.OLD}"},
+                )
+                assert await self._wait_for_phone()
+
+                set_pairing_code(self.OLD)
+                await asyncio.sleep(0.5)
+
+                assert not ws.closed, "an unchanged code must not drop the session"
+                assert is_phone_connected()
+                await ws.close()
+
+        asyncio.run(scenario())
+
+    def test_set_pairing_code_without_a_relay_is_still_a_noop(self):
+        stop_relay()
+        set_pairing_code(self.NEW)  # must not raise
+        assert not is_relay_running()
+
+
+class TestNonAsciiTokenComparison:
+    """AUTH-5: a non-ASCII Bearer token must be a counted rejection, not a 500.
+
+    `hmac.compare_digest` refuses to compare `str` values containing non-ASCII
+    characters, and neither call site was wrapped — so a garbage `Authorization`
+    header produced an unhandled TypeError → aiohttp 500, and because
+    `_auth_record_failure` sat on the line *after* the comparison, the attempt was
+    never counted against the throttle.
+    """
+
+    CODE = "ABC234"
+    PORT = 19974
+
+    def test_compare_digest_would_have_raised(self):
+        """Pins the bug the helper exists for."""
+        import hmac
+
+        with pytest.raises(TypeError):
+            hmac.compare_digest("café", self.CODE)
+
+    @pytest.mark.parametrize(
+        "token,expected,result",
+        [
+            ("ABC234", "ABC234", True),
+            ("café", "ABC234", False),
+            ("ABC234", "café", False),
+            ("日本", "日本", True),
+            ("日本", "ABC234", False),
+            ("", "ABC234", False),
+            ("ABC234", "", False),
+            ("", "", True),
+            ("abc234", "ABC234", False),
+            ("\ud800", "ABC234", False),  # lone surrogate: surrogateescape must cope
+        ],
+    )
+    def test_tokens_equal_never_raises(self, token, expected, result):
+        from tools.android_relay import _tokens_equal
+
+        assert _tokens_equal(token, expected) is result
+
+    def test_tokens_equal_rejects_non_strings(self):
+        from tools.android_relay import _tokens_equal
+
+        assert _tokens_equal(None, self.CODE) is False
+        assert _tokens_equal(self.CODE, None) is False
+        assert _tokens_equal(123456, self.CODE) is False
+
+    def _handshake_status(self, header_value: str):
+        import asyncio
+
+        import aiohttp
+
+        async def attempt():
+            async with aiohttp.ClientSession() as session:
+                try:
+                    ws = await session.ws_connect(
+                        f"ws://127.0.0.1:{self.PORT}/ws",
+                        headers={"Authorization": header_value},
+                    )
+                except aiohttp.WSServerHandshakeError as exc:
+                    return exc.status
+                await ws.close()
+                return None
+
+        return asyncio.run(attempt())
+
+    def test_ws_rejects_a_non_ascii_token_with_403_not_500(self):
+        start_relay(pairing_code=self.CODE, port=self.PORT)
+
+        assert self._handshake_status("Bearer café") == 403
+
+    def test_http_rejects_a_non_ascii_token_with_401_not_500(self):
+        import requests
+
+        start_relay(pairing_code=self.CODE, port=self.PORT)
+
+        response = requests.get(
+            f"http://127.0.0.1:{self.PORT}/ping",
+            headers={"Authorization": "Bearer café"},
+            timeout=10,
+        )
+
+        assert response.status_code == 401
+
+    def test_a_non_ascii_attempt_counts_towards_the_throttle(self):
+        """The accounting hole: garbage traffic used to be free."""
+        start_relay(pairing_code=self.CODE, port=self.PORT)
+        assert not _auth_is_blocked("127.0.0.1")
+
+        for _ in range(_AUTH_MAX_ATTEMPTS):
+            assert self._handshake_status("Bearer café") == 403
+
+        assert _auth_is_blocked("127.0.0.1"), (
+            "non-ASCII attempts must be recorded like any other failure"
+        )
+
+    def test_a_valid_token_still_authenticates(self):
+        start_relay(pairing_code=self.CODE, port=self.PORT)
+
+        assert self._handshake_status(f"Bearer {self.CODE}") is None

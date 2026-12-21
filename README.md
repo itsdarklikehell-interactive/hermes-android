@@ -9,7 +9,7 @@ Phone (home WiFi)  ──WebSocket──>  Hermes Server (cloud)  <──HTTP─
                                    relay on port 8766
 ```
 
-The phone connects **out** to your Hermes server — works behind any NAT, no port forwarding, no VPN, no USB. Just a 6-character pairing code.
+The phone connects **out** to your Hermes server — works behind any NAT, no port forwarding, no VPN, no USB. Just a pairing code (12 characters on new installs).
 
 ## Repository Structure
 
@@ -34,7 +34,7 @@ mkdir -p ~/.hermes/plugins
 cp -r hermes-android-plugin ~/.hermes/plugins/hermes-android
 ```
 
-Restart hermes — run `/plugins` to verify. Should show: `✓ hermes-android v0.5.0 (42 tools)`
+Restart hermes — run `/plugins` to verify. Should show: `✓ hermes-android v0.6.0 (42 tools)`
 
 ## Quick Start
 
@@ -75,7 +75,7 @@ Tell hermes (via Telegram, Discord, etc):
 ```
 Connect to my phone, code is <CODE>
 ```
-Where `<CODE>` is the 6-character pairing code shown in the app.
+Where `<CODE>` is the pairing code shown in the app (12 characters on new installs; older 6-character codes still work).
 
 Hermes will reply with the server address. Enter it in the app and tap **Connect**.
 
@@ -132,7 +132,7 @@ All other tools (tap, swipe, type, screenshot, read screen, open apps, etc.) wor
 | `android_swipe` | Swipe up/down/left/right |
 | `android_scroll` | Scroll screen or element |
 | `android_open_app` | Launch app by package name |
-| `android_press_key` | Press back, home, recents, etc. |
+| `android_press_key` | Press a global key: `back`, `home`, `recents`, `notifications`, `quick_settings`, `power`, `lock_screen`, `take_screenshot`, `wake` |
 | `android_wait` | Wait for element to appear |
 | `android_get_apps` | List installed apps |
 | `android_current_app` | Get foreground app info |
@@ -147,13 +147,13 @@ All other tools (tap, swipe, type, screenshot, read screen, open apps, etc.) wor
 | `android_search_contacts` | Search contacts by name |
 | `android_send_sms` | Send SMS to a phone number |
 | `android_call` | Make a phone call or open dialer |
-| `android_media` | Control media playback (play, pause, next, previous) |
+| `android_media` | Control media playback (play, pause, toggle, next, previous) |
 | `android_macro` | Execute a sequence of android tool calls as ordered steps in one request |
 | `android_send_intent` | Send an Android intent |
 | `android_broadcast` | Send a broadcast intent |
 | `android_clipboard_read` | Read clipboard contents |
 | `android_clipboard_write` | Write text to clipboard |
-| `android_notifications` | Read current notifications |
+| `android_notifications` | Read current notifications (dismissed ones only with `include_removed=true`) |
 | `android_events` | Read recent accessibility events |
 | `android_event_stream` | Stream accessibility events in real-time |
 | `android_screen_record` | Record screen video for a duration |
@@ -183,12 +183,20 @@ ones after successful finalization.
 | Call Phone | Settings > Apps > Permissions > Phone | `android_call` (auto-dial) |
 | Notification Listener | Settings > Special app access > Notification access | `android_notifications`, `android_events` |
 
+The manifest also declares `com.termux.permission.RUN_COMMAND` for the opt-in
+**Termux Auto-Revival** switch in the app (default OFF): after repeated relay
+failures it fires a Termux `RUN_COMMAND` intent to restart the stack, at most 3
+times in total. It targets a fixed script path
+(`~/.termux/boot/start-hermes.sh` inside Termux's home) that you must create
+yourself, and needs Termux's *Allow external apps* enabled — see
+[docs/configuration.md](docs/configuration.md) before turning it on.
+
 ## Architecture
 
 **Android app (Kotlin):**
 - AccessibilityService reads the UI tree and performs taps/types/swipes
 - WebSocket client (OkHttp) connects out to the Hermes server
-- Ktor HTTP server for local/USB development
+- Ktor HTTP server on port 8765 for local/USB development (fixed port, opt-in via the in-app toggle)
 - Pairing code authentication
 - Screenshot capture via AccessibilityService API
 - Terminal-themed UI
@@ -198,14 +206,31 @@ ones after successful finalization.
 - Tools register into hermes-agent's tool registry
 - Rate-limited authentication (5 attempts / 60s, then 5min block)
 - Auto-detects server public IP for setup instructions
+- Optional TLS: set `ANDROID_RELAY_CERT` + `ANDROID_RELAY_KEY` and the relay serves `https`/`wss` (see [docs/configuration.md](docs/configuration.md))
 
 ## Security
 
 See [SECURITY.md](SECURITY.md) for details. Key points:
-- Pairing code authentication with rate limiting
-- Phone connects out (never directly exposed)
-- Currently unencrypted (`ws://`) — use TLS proxy for production
-- Full device access once paired — only connect to trusted servers
+- Pairing code authentication with rate limiting. Rotating the code on the phone
+  drops the live relay session and re-dials with the new one; `android_setup`
+  pushes a new code to an already-running relay and closes sessions using the old
+  one
+- Phone connects out to the relay — and it listens on `0.0.0.0:8765` for direct
+  USB/LAN use only when the in-app dev-server toggle is on (off by default),
+  so relay-mode users expose nothing on the local network
+- `wss://` when you ask for it: the scheme you type wins, and a bare relay host
+  dials plaintext `ws://` (the phone cannot know whether the relay was given a
+  certificate). `android_setup` prints the address with the scheme the relay is
+  really serving — `wss://ip:8766` with `ANDROID_RELAY_CERT` + `ANDROID_RELAY_KEY`
+  set, `ws://ip:8766` without — and the app draws a persistent red warning plus a
+  toast on plaintext to a non-private host. Plaintext `ws://` allows command
+  injection, not just sniffing, so keep it to a LAN you control. The app validates
+  with the platform trust store, so the certificate must be CA-trusted — no
+  self-signed certs, no pinning, no bypass
+- Password fields are redacted from screen reads and events; screenshots and
+  screen recordings are pixels and are not
+- Full device access once paired (screen, input, microphone, SMS, calls, contacts,
+  location, clipboard, notifications, intents) — only connect to trusted servers
 
 ## Development
 
@@ -214,9 +239,9 @@ See [SECURITY.md](SECURITY.md) for details. Key points:
 pip install -e ".[dev]"
 python -m pytest tests/
 
-# Android build
+# Android build + unit tests
 cd hermes-android-bridge
-./gradlew assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 ```
 
 ## Roadmap
@@ -228,7 +253,6 @@ direct SMS/calls, location, microphone recording, screen-wake key, text-to-speec
 and a persistent systemd relay are all in. What's still ahead:
 
 ### Upcoming
-- TLS/WSS support for encrypted phone↔server communication
 - Server-side call counter to prevent tool call loops
 - Better error reporting (screenshot + annotated explanation on failure)
 - File transfer — send files/photos between phone and server
@@ -251,3 +275,4 @@ and a persistent systemd relay are all in. What's still ahead:
 ## Links
 
 - **hermes-agent**: [github.com/NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
+- **Community projects**: [COMMUNITY.md](COMMUNITY.md) — third-party tools built around hermes-android

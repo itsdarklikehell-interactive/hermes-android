@@ -16,9 +16,12 @@ import android.widget.TextView
 import android.widget.Toast
 import com.hermesandroid.bridge.auth.PairingManager
 import com.hermesandroid.bridge.BuildConfig
+import com.hermesandroid.bridge.client.PairingRotationPolicy
 import com.hermesandroid.bridge.client.RelayClient
+import com.hermesandroid.bridge.client.RelayUrl
 import com.hermesandroid.bridge.media.ScreenRecorder
 import com.hermesandroid.bridge.overlay.StatusOverlay
+import com.hermesandroid.bridge.server.BridgeServer
 import com.hermesandroid.bridge.service.BridgeAccessibilityService
 import java.net.NetworkInterface
 
@@ -26,6 +29,14 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_CODE_SCREEN_RECORD = 1001
+
+        /**
+         * TRANS-1: a plaintext WebSocket is not just readable by anyone on the
+         * path, it is *injectable* — the phone dispatches every frame that
+         * arrives as an authenticated command. Say so in those words.
+         */
+        private const val PLAINTEXT_WARNING =
+            "\u26a0 Plaintext ws:// to a public host \u2014 anyone on the network path can read AND inject commands. Use wss:// (see SECURITY.md)."
     }
 
     private lateinit var tvA11yStatus: TextView
@@ -40,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var switchOverlay: Switch
     private lateinit var switchScreenRecord: Switch
     private lateinit var switchRevival: Switch
+    private lateinit var switchDevServer: Switch
     private lateinit var tvPairingCode: TextView
     private lateinit var btnRegenerate: Button
     private lateinit var etServerUrl: EditText
@@ -48,6 +60,9 @@ class MainActivity : Activity() {
     private lateinit var btnDisconnect: Button
     private lateinit var tvAddress: TextView
     private lateinit var tvVersion: TextView
+
+    /** Non-null while the configured relay URL means plaintext to a public host. */
+    private var plaintextWarning: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,6 +80,7 @@ class MainActivity : Activity() {
         switchOverlay = findViewById(R.id.switchOverlay)
         switchScreenRecord = findViewById(R.id.switchScreenRecord)
         switchRevival = findViewById(R.id.switchRevival)
+        switchDevServer = findViewById(R.id.switchDevServer)
         tvPairingCode = findViewById(R.id.tvPairingCode)
         btnRegenerate = findViewById(R.id.btnRegenerate)
         etServerUrl = findViewById(R.id.etServerUrl)
@@ -115,8 +131,24 @@ class MainActivity : Activity() {
         btnRegenerate.setOnClickListener {
             PairingManager.regenerateCode()
             tvPairingCode.text = PairingManager.getCode()
+            // AUTH-1: rotation must reach the relay as well. The WebSocket was
+            // authenticated with the OLD code, so that session keeps working until
+            // it is dropped — and the client would otherwise re-dial with a stale
+            // code of its own. Report what actually happened instead of implying
+            // the rotation took effect everywhere by itself.
+            when (RelayClient.onPairingCodeRotated()) {
+                PairingRotationPolicy.Action.RECONNECT -> Toast.makeText(
+                    this, "Pairing code rotated — reconnecting relay…", Toast.LENGTH_LONG
+                ).show()
+                PairingRotationPolicy.Action.DROP -> Toast.makeText(
+                    this, "Pairing code rotated — relay session closed", Toast.LENGTH_LONG
+                ).show()
+                PairingRotationPolicy.Action.NONE -> Toast.makeText(
+                    this, "New pairing code generated", Toast.LENGTH_SHORT
+                ).show()
+            }
+            updateRelayButton()
             updateStatus()
-            Toast.makeText(this, "New pairing code generated", Toast.LENGTH_SHORT).show()
         }
 
         tvPairingCode.setOnClickListener {
@@ -161,6 +193,14 @@ class MainActivity : Activity() {
             }
         }
 
+        // Finding #1: explicit opt-in for the LAN HTTP server (off by
+        // default). Toggling also exercises BridgeServer.stop (#42).
+        switchDevServer.setOnCheckedChangeListener { _, isChecked ->
+            BridgeServer.setDevModeEnabled(isChecked)
+            updateConnectionInfo()
+            updateStatus()
+        }
+
         // Opt-in for the Termux auto-revival watchdog (RUN_COMMAND).
         // Default OFF — silent script execution must be explicitly enabled.
         switchRevival.setOnCheckedChangeListener { _, isChecked ->
@@ -180,10 +220,13 @@ class MainActivity : Activity() {
         switchOverlay.setOnCheckedChangeListener(null)
         switchScreenRecord.setOnCheckedChangeListener(null)
         switchRevival.setOnCheckedChangeListener(null)
+        switchDevServer.setOnCheckedChangeListener(null)
 
         switchAccessibility.isChecked = BridgeAccessibilityService.instance != null
         switchOverlay.isChecked = Settings.canDrawOverlays(this)
         switchScreenRecord.isChecked = ScreenRecorder.hasPermission()
+        // Finding #1: dev server is OFF by default; reflect actual state.
+        switchDevServer.isChecked = BridgeServer.isRunning()
         switchRevival.isChecked =
             getSharedPreferences("hermes_bridge_prefs", MODE_PRIVATE)
                 .getBoolean("termux_revival_enabled", false)
@@ -195,12 +238,18 @@ class MainActivity : Activity() {
         val savedUrl = RelayClient.serverUrl
         if (!savedUrl.isNullOrBlank()) {
             etServerUrl.setText(savedUrl)
+            plaintextWarning = warningFor(savedUrl)
         }
 
         RelayClient.onStatusChanged = { connected, message ->
-            tvRelayStatus.text = message
+            val warning = plaintextWarning
+            tvRelayStatus.text = if (warning != null) "$message\n$warning" else message
             tvRelayStatus.setTextColor(
-                if (connected) 0xFF4CAF50.toInt() else 0xFF888888.toInt()
+                when {
+                    warning != null -> 0xFFFF5252.toInt()
+                    connected -> 0xFF4CAF50.toInt()
+                    else -> 0xFF888888.toInt()
+                }
             )
             btnDisconnect.visibility = if (connected || RelayClient.isConnected) View.VISIBLE else View.GONE
             btnConnect.text = if (RelayClient.isConnected) "CONNECTED" else "CONNECT"
@@ -221,6 +270,10 @@ class MainActivity : Activity() {
                 return@setOnClickListener
             }
             val code = PairingManager.getCode()
+            // TRANS-1: warn before dialling, not after — and keep the warning on
+            // the status line, since a Toast disappears.
+            plaintextWarning = warningFor(url)
+            plaintextWarning?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
             RelayClient.connect(url, code)
         }
 
@@ -242,8 +295,15 @@ class MainActivity : Activity() {
             btnConnect.text = "CONNECTED"
             btnConnect.background = getDrawable(R.drawable.bg_input_dark)
             btnConnect.setTextColor(0xFF4CAF50.toInt())
-            tvRelayStatus.text = "Connected to ${RelayClient.serverUrl}"
-            tvRelayStatus.setTextColor(0xFF4CAF50.toInt())
+            val warning = plaintextWarning
+            tvRelayStatus.text = if (warning != null) {
+                "Connected to ${RelayClient.serverUrl}\n$warning"
+            } else {
+                "Connected to ${RelayClient.serverUrl}"
+            }
+            tvRelayStatus.setTextColor(
+                if (warning != null) 0xFFFF5252.toInt() else 0xFF4CAF50.toInt()
+            )
         } else {
             btnDisconnect.visibility = View.GONE
             btnConnect.text = "CONNECT"
@@ -252,14 +312,26 @@ class MainActivity : Activity() {
         }
     }
 
+    /** TRANS-1: null when the URL is TLS or private/LAN, the warning when it is not. */
+    private fun warningFor(url: String): String? =
+        if (RelayUrl.isPlaintextToPublicHost(url)) PLAINTEXT_WARNING else null
+
     private fun updateConnectionInfo() {
-        val ip = getLocalIpAddress()
-        tvAddress.text = "http://$ip:8765 (USB/LAN)"
+        // Finding #1: only advertise the LAN address when the dev server
+        // is actually running — otherwise it is not reachable.
+        tvAddress.text = if (BridgeServer.isRunning()) {
+            val ip = getLocalIpAddress()
+            "http://$ip:8765 (USB/LAN)"
+        } else {
+            "dev server off — relay mode"
+        }
     }
 
     private fun updateStatus() {
         val serviceRunning = BridgeAccessibilityService.instance != null
         val relayConnected = RelayClient.isConnected
+        // Finding #42: the one production caller of the overlay dot.
+        StatusOverlay.setStatus(relayConnected)
 
         tvA11yStatus.text = if (serviceRunning) "active" else "inactive"
         tvA11yStatus.setTextColor(if (serviceRunning) 0xFF4CAF50.toInt() else 0xFF888888.toInt())
@@ -267,8 +339,15 @@ class MainActivity : Activity() {
             if (serviceRunning) R.drawable.bg_status_dot_green else R.drawable.bg_status_dot_grey
         )
 
-        tvServerStatus.text = "8765"
-        tvServerStatus.setTextColor(0xFF4CAF50.toInt())
+        // Finding #1: the :8765 badge is green only while the dev server
+        // actually listens; relay mode shows it off instead of implying LAN.
+        if (BridgeServer.isRunning()) {
+            tvServerStatus.text = "8765"
+            tvServerStatus.setTextColor(0xFF4CAF50.toInt())
+        } else {
+            tvServerStatus.text = "off"
+            tvServerStatus.setTextColor(0xFF888888.toInt())
+        }
 
         if (relayConnected) {
             tvRelayAddr.text = RelayClient.serverUrl

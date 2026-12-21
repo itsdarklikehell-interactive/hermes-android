@@ -23,7 +23,7 @@ Hermes Agent (this server)  ──HTTP──>  Hermes Bridge app (Android phone)
 
 ## Setup / Connecting a Phone
 
-When the user wants to connect their phone, ask for their **pairing code** — a 6-character code shown in the Hermes Bridge app (e.g. `K7V3NP`).
+When the user wants to connect their phone, ask for their **pairing code** — the code shown in the Hermes Bridge app (12 characters on new installs, e.g. `K7V3NP9XQ2ZA`; older 6-character codes still work).
 
 Then call:
 ```
@@ -62,6 +62,15 @@ you exact element text, node IDs, and tap targets — always use it first.
 
 - `android_read_screen(include_bounds=False)` — get the full accessibility tree as JSON. Returns every visible UI element with text, className, nodeId, clickable, etc. **Always call this before interacting. This is your default screen-reading tool.**
 - `android_find_nodes(text=..., class_name=..., clickable=True)` — search the accessibility tree for specific elements without pulling the whole tree. Use to locate a known button/field directly.
+
+**Password fields are redacted.** Any node the platform marks as a password field
+comes back as `text: "[redacted]"` with no `contentDescription`/`hintText`, plus
+`password: true` in `android_find_nodes`/`android_describe_node`; the same applies
+to `android_events`. The field itself is still listed — nodeId, class and bounds
+are intact — so tap it and `android_type()` into it as usual. Never try to read a
+secret back, and never work around this by typing one into a non-password field.
+`android_screenshot`/`android_screen_record` are pixels, not nodes: they show
+whatever is on screen, including secrets.
 - `android_screenshot()` — capture a screenshot as base64 PNG. **Only** for: showing the user what's on screen, verifying visual layout, or apps the accessibility tree can't see (canvas/game rendering). Never use it to search for where to tap — use `android_read_screen`, `android_find_nodes`, or `android_tap_text` instead.
 - `android_current_app()` — get the package name and activity of the foreground app.
 
@@ -162,7 +171,7 @@ For any task, follow this pattern and then STOP:
 5. `android_tap_text("Type a message")`
 6. `android_type("<message text>")`
 7. **STOP** — Confirm with user before sending
-8. `android_tap_text("Send")` or `android_press_key("enter")`
+8. `android_tap_text("Send")` — `android_press_key` has no `enter` key; the bridge rejects keyboard keys (see the Keys section above).
 
 **Pitfalls:** Message input is `android.widget.EditText`. Read screen after typing to verify before sending.
 
@@ -171,17 +180,27 @@ For any task, follow this pattern and then STOP:
 **Reading messages — use the accessibility tree, NOT screenshots.**
 Screenshot + vision loops are slow and burn tokens; the tree has the text already.
 
-1. Incoming messages arrive as notifications — `android_notifications()` returns sender + preview with no UI navigation at all. Poll it (or `android_events()`) instead of opening the app.
+1. Incoming messages arrive as notifications — `android_notifications()` returns sender + preview with no UI navigation at all. Poll it (or `android_events()`, after `android_event_stream(True)` — capture is off by default) instead of opening the app.
 2. For thread history: `android_open_app("com.google.android.apps.messaging")` → `android_tap_text("<contact>")` → `android_read_screen()`. Scroll with `android_scroll("up")` and re-read for older messages.
 3. To locate a specific message or conversation, `android_find_nodes(text="<keyword>")` is much cheaper than reading the whole screen.
 
-**Drafting without sending (review-first workflow):**
-```
-android_send_intent("android.intent.action.SENDTO",
-                    data_uri="smsto:<number>",
-                    extras={"sms_body": "<draft text>"})
-```
-This opens the compose screen pre-filled — the user reviews and hits send themselves. Prefer this over `android_send_sms` whenever the user wants to approve messages; `android_send_sms` sends immediately and must be confirmed with the user first.
+**Drafting without sending (review-first workflow):** there is no intent
+shortcut. The bridge blocks the `smsto:`, `mmsto:` and `tel:` URI schemes and
+every `android.settings.*` action, so `android_send_intent` cannot open a
+pre-filled compose screen. Draft in the conversation instead: show the recipient
+and the exact text, get an explicit yes, then call `android_send_sms(to, body)`
+once. `android_send_sms` sends immediately and must be confirmed with the user
+first.
+
+Call it **once**, whatever comes back. The response carries a `status` and a
+segment tally: `sent` means the radio confirmed every segment; `failed` means
+every segment reported and none succeeded, so nothing went out and a retry is
+safe; `partially_sent` means some segments were confirmed and one failed, so the
+recipient already has the opening of the message; `queued_unconfirmed` means the
+message was handed to the radio but no send report arrived inside the 10 s window.
+For the last two — **do not resend**. They are reported as successes precisely so
+a caller does not retry and deliver the same SMS twice. Say what was and was not
+confirmed, and stop.
 
 **Contact lookup:** `android_search_contacts("<name>")` returns numbers directly — don't navigate the Contacts app.
 

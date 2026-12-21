@@ -9,6 +9,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.hermesandroid.bridge.audio.MicrophoneRecordingFiles
+import com.hermesandroid.bridge.auth.PairingManager
 import com.hermesandroid.bridge.server.CommandDispatcher
 import com.hermesandroid.bridge.service.BridgeAccessibilityService
 import kotlinx.coroutines.*
@@ -29,19 +30,116 @@ object RelayClient {
     private const val TAG = "RelayClient"
     private const val PREFS_NAME = "hermes_bridge_prefs"
     private const val KEY_SERVER_URL = "relay_server_url"
-    private const val KEY_PAIRING_CODE = "relay_pairing_code"
+
+    /**
+     * AUTH-1: this duplicate code store is gone. [PairingManager] is the single
+     * source of truth for the code presented on the relay handshake, so tapping
+     * **Regenerate** rotates what the relay client actually presents. The legacy
+     * key is cleared in [init] so an upgraded install cannot keep a stale,
+     * still-valid code on disk next to the rotated one.
+     */
+    private const val KEY_LEGACY_PAIRING_CODE = "relay_pairing_code"
     private const val MAX_BACKOFF_MS = 30_000L
     private const val MAX_RETRIES = 5
 
     // --- Termux revival watchdog ---
     // When the relay is unreachable past these thresholds, fire the
-    // Termux RUN_COMMAND intent to restart the whole stack (start-zee.sh).
+    // Termux RUN_COMMAND intent to restart the whole stack.
     private const val WATCHDOG_FAILURES_TO_TRIGGER = 3
     private const val WATCHDOG_COOLDOWN_MS = 600_000L  // 10 min
-    private val revivalPolicy = RevivalPolicy(WATCHDOG_FAILURES_TO_TRIGGER, WATCHDOG_COOLDOWN_MS)
+    private const val WATCHDOG_MAX_FIRES = RevivalPolicy.DEFAULT_MAX_FIRES
+    private val revivalPolicy = RevivalPolicy(
+        WATCHDOG_FAILURES_TO_TRIGGER,
+        WATCHDOG_COOLDOWN_MS,
+        maxFires = WATCHDOG_MAX_FIRES,
+    )
     private const val KEY_FAILURES = "watchdog_failures"
+    private const val KEY_FIRES = "watchdog_fires"
     private const val KEY_LAST_FIRE = "watchdog_last_fire_ms"
     private const val KEY_REVIVAL_ENABLED = "termux_revival_enabled"
+
+    /** How long the watchdog waits after firing before retrying the connection. */
+    internal const val REVIVAL_RECONNECT_DELAY_MS = 30_000L
+
+    /**
+     * Scope the post-revival delayed reconnect runs on (review F9).
+     *
+     * This must NOT be the per-connection [scope]. The reconnect calls
+     * [connect], whose first statement is [disconnect] — and `disconnect()` does
+     * `scope?.cancel(); scope = null`, cancelling the very scope the caller is
+     * running on. It only ever worked because nothing between `disconnect()` and
+     * the end of `doConnect()` suspends, so cancellation of the enclosing job
+     * could not interrupt it. The moment `connect()` or `doConnect()` gains a
+     * suspension point — `withContext(Dispatchers.Main)` to update the UI, an
+     * `await` on DNS — the first one throws `CancellationException`, the
+     * reconnect aborts silently, and the watchdog fires the script but never
+     * reconnects: exactly the bug the comment at the call site claims was fixed.
+     *
+     * The scope outliving `disconnect()` is the point, and the reason the job has
+     * to be tracked separately: see [revivalReconnectJob] (review F11).
+     */
+    internal var revivalScope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /**
+     * Handle for the one pending post-revival reconnect (review F11).
+     *
+     * F9's remedy was a scope nobody cancels, which over-corrected: `disconnect()`
+     * cleared `shouldReconnect` and tore the session down, but the coroutine
+     * waiting out its 30 s was nobody's to stop, so a user who tapped
+     * **Disconnect** — or **Connect** against a different relay — was silently
+     * overridden by a dial they had already cancelled. The scope still outlives
+     * the session; the job does not.
+     *
+     * The coroutine clears this handle itself, under the same monitor, before it
+     * calls the connector: `connect()` cancels [revivalReconnectJob], and
+     * cancelling the coroutine that is making the call would reintroduce exactly
+     * F9's "fires but never reconnects".
+     *
+     * Readable outside the object so `RelayClientRevivalReconnectTest` can pin
+     * [revivalReconnectMayDial] against the states this handle passes through, but
+     * **not writable** (review F40): an `internal var` let any code in the module —
+     * including a test — publish a job that `reconnectDelayed()` never scheduled,
+     * which is a state production cannot reach and a test could assert on happily.
+     * Only `reconnectDelayed()`, `cancelRevivalReconnect()` and the coroutine itself
+     * assign it, and the tests reach every state they need through those.
+     */
+    @Volatile
+    internal var revivalReconnectJob: Job? = null
+        private set
+
+    /** Seam so a test can observe the reconnect without opening a real WebSocket. */
+    internal var revivalConnector: (url: String, code: String) -> Unit = { url, code ->
+        connect(url, code)
+    }
+
+    // Termux RUN_COMMAND target. Termux requires an absolute path under its own
+    // $HOME, and the user must have enabled Termux > Settings > "Allow external
+    // apps" — otherwise startService throws SecurityException.
+    internal const val TERMUX_PACKAGE = "com.termux"
+    internal const val TERMUX_RUN_COMMAND_ACTION = "com.termux.RUN_COMMAND"
+    internal const val TERMUX_RUN_COMMAND_SERVICE = "com.termux.app.RunCommandService"
+    internal const val EXTRA_RUN_COMMAND_PATH = "com.termux.RUN_COMMAND_PATH"
+    internal const val EXTRA_RUN_COMMAND_BACKGROUND = "com.termux.RUN_COMMAND_BACKGROUND"
+    internal const val EXTRA_RUN_COMMAND_SESSION_ACTION = "com.termux.RUN_COMMAND_SESSION_ACTION"
+
+    /**
+     * Script the watchdog asks Termux to run.
+     *
+     * This was a hardcoded
+     * `/data/data/com.termux/files/home/.termux/boot/start-zee.sh` — one
+     * contributor's private stack launcher, shipped in a public repo and a public
+     * APK, not configurable and not documented anywhere. Any other user who
+     * enabled the "Termux Auto-Revival" switch had the bridge fire RUN_COMMAND at
+     * a script that did not exist on their device: Termux logged an error, the
+     * bridge showed "Stack unreachable — firing Termux revival…", nothing
+     * recovered, and the user believed auto-recovery was on.
+     *
+     * The location is unchanged (Termux's own boot directory, so the same script
+     * also runs when Termux starts); only the name is now the project's rather
+     * than a person's. docs/configuration.md says what to put in it.
+     */
+    internal const val DEFAULT_REVIVAL_SCRIPT =
+        "/data/data/com.termux/files/home/.termux/boot/start-hermes.sh"
 
     private val gson = Gson()
     private val client = OkHttpClient.Builder()
@@ -54,6 +152,21 @@ object RelayClient {
     private var prefs: SharedPreferences? = null
     private var appContext: Context? = null
     private val reconnectPolicy = ReconnectPolicy(maxRetries = MAX_RETRIES, maxBackoffMs = MAX_BACKOFF_MS)
+    private val rotationPolicy = PairingRotationPolicy()
+
+    /**
+     * Test seam: unit tests replace this to observe dial attempts (URL + code)
+     * without opening a real socket. Production always routes to [doConnect].
+     */
+    internal var connector: (url: String, code: String) -> Unit = { url, code -> doConnect(url, code) }
+
+    /**
+     * Test seam: how a scheduled reconnect waits out its backoff. Production
+     * behaviour is exactly [delay] — the default delegates to it and nothing
+     * else changes. Tests substitute an instantaneous or parkable wait so
+     * the retry cap and cancellation can be exercised without real time.
+     */
+    internal var backoffDelay: suspend (Long) -> Unit = { delay(it) }
 
     /** True between scheduling a reconnect and that attempt firing. Guards against
      *  onClosed + onFailure both scheduling for the same dead connection. */
@@ -68,6 +181,23 @@ object RelayClient {
     @Volatile
     private var sessionStartedNs: Long = 0L
 
+    /**
+     * HTTP status from the most recent failure **of the attempt now in flight**, or
+     * 0 for a transport-level failure. The watchdog needs it: a 401/403 is a
+     * credential problem that restarting Termux cannot fix, so it must not spend
+     * the fire budget.
+     *
+     * Internal (test seam): `RelayClientFailureClassificationTest` pins that the
+     * value describes one attempt — see [recordFailureHttpCode].
+     */
+    @Volatile
+    internal var lastFailureHttpCode: Int = 0
+
+    /** Guards the "watchdog gave up" status so it is reported once, not on every
+     *  failure after the budget is spent. */
+    @Volatile
+    private var exhaustedNotified: Boolean = false
+
     @Volatile
     var isConnected: Boolean = false
         private set
@@ -79,9 +209,12 @@ object RelayClient {
         get() = prefs?.getString(KEY_SERVER_URL, null)
         set(value) { prefs?.edit()?.putString(KEY_SERVER_URL, value)?.apply() }
 
-    var pairingCode: String?
-        get() = prefs?.getString(KEY_PAIRING_CODE, null)
-        set(value) { prefs?.edit()?.putString(KEY_PAIRING_CODE, value)?.apply() }
+    /**
+     * The code presented to the relay. Always [PairingManager.getCode] — there is
+     * deliberately no second store to drift out of sync (AUTH-1).
+     */
+    val pairingCode: String?
+        get() = PairingManager.getCode().takeIf { it.isNotBlank() }
 
     /** Callback for UI updates. Called on main thread. */
     var onStatusChanged: ((connected: Boolean, message: String) -> Unit)? = null
@@ -89,6 +222,9 @@ object RelayClient {
     fun init(context: Context) {
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         appContext = context.applicationContext
+        // AUTH-1: drop the pre-fix duplicate code store; a rotated code must not
+        // leave the previous one readable on disk.
+        prefs?.edit()?.remove(KEY_LEGACY_PAIRING_CODE)?.apply()
     }
 
     // Shares the monitor with scheduleReconnect/beginReconnectAttempt: these run
@@ -96,21 +232,130 @@ object RelayClient {
     // and an interleaving there can strand reconnectPending set with no
     // coroutine left to clear it, killing auto-reconnect for the process.
     @Synchronized
-    fun connect(serverUrl: String, pairingCode: String) {
+    fun connect(serverUrl: String, pairingCode: String = "") {
+        // F11: an explicit connect supersedes a pending post-revival reconnect.
+        // Before the code check, not only via disconnect() below — a connect that
+        // bails out on a missing pairing code must still cancel the stale dial,
+        // otherwise the watchdog reconnects to a URL the user just walked away from.
+        cancelRevivalReconnect()
+        // AUTH-1: the code always comes from PairingManager; the argument is only
+        // a fallback for a manager that has no code yet (pre-init / unit tests).
+        val code = effectivePairingCode(pairingCode)
+        if (code == null) {
+            notifyStatus(false, "No pairing code available — tap Regenerate")
+            return
+        }
+
         disconnect()
 
         this.serverUrl = serverUrl
-        this.pairingCode = pairingCode
         shouldReconnect = true
         reconnectPolicy.reset()
+        // F12: the auth classification is per attempt. A code left over from a
+        // previous connect cycle must not be read as this one's credential
+        // failure — exhaustion can be reached through onClosed, which writes
+        // nothing, so whatever is sitting here is what the watchdog believes.
+        lastFailureHttpCode = 0
+        // A manual Connect is the user re-arming, so the "gave up" notice is
+        // allowed to be shown again if this attempt exhausts the budget too.
+        // The fire budget itself is only refilled by a session that opens.
+        exhaustedNotified = false
 
         scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-        doConnect(serverUrl, pairingCode)
+        connector(serverUrl, code)
+    }
+
+    private fun effectivePairingCode(requested: String?): String? =
+        PairingManager.getCode().takeIf { it.isNotBlank() }
+            ?: requested?.takeIf { it.isNotBlank() }
+
+    /**
+     * Whether a woken post-revival reconnect may still dial (review F32).
+     *
+     * `shouldReconnect` alone is not enough. The coroutine wakes from its delay and
+     * then has to wait for the monitor, and `disconnect()`/`connect()` are both
+     * `@Synchronized` — so a user who disconnects and reconnects while it was waiting
+     * leaves the flag **true**, because their own `connect()` set it. A flag-only
+     * guard then dials the old URL over the top of the connection the user just
+     * made: F11 again, one lock acquisition later.
+     *
+     * So the job checks itself as well — still uncancelled, and still the one
+     * [reconnectDelayed] last scheduled. Called from inside the monitor the dial also
+     * runs under, which is what makes the answer and the dial one step (F25).
+     *
+     * `@Synchronized` so it is correct standalone; reentrant from the coroutine, which
+     * already holds the monitor.
+     */
+    @Synchronized
+    internal fun revivalReconnectMayDial(self: Job?): Boolean {
+        if (self == null) return false
+        // Cancelled while it waited for the monitor: disconnect(), connect() or a
+        // newer watchdog fire all cancel it, and only connect() re-arms the flag.
+        if (self.isCancelled) return false
+        // Superseded: a second fire replaced the handle, or a disconnect cleared it.
+        if (revivalReconnectJob !== self) return false
+        return shouldReconnect
+    }
+
+    /** F11: drop a reconnect the watchdog scheduled but the user has overtaken. */
+    @Synchronized
+    private fun cancelRevivalReconnect() {
+        revivalReconnectJob?.cancel()
+        revivalReconnectJob = null
+    }
+
+    /**
+     * Record the HTTP status a failed attempt reported (review F12).
+     *
+     * The generation check and the write have to be one step. `onFailure` runs on
+     * an OkHttp callback thread, and an inline `if (myGeneration != generation)`
+     * followed by an assignment let a socket that had already been superseded pass
+     * the check, be descheduled, and write *after* the attempt that replaced it had
+     * connected and reset the field. The stale 401 then sat there until exhaustion
+     * was reached through a clean `onClosed` — which writes nothing — and
+     * `maybeFireTermuxRevival` read it as "a credential problem, do not spend the
+     * fire budget": a wrong value does not just mislabel a log, it switches the
+     * recovery path off for that whole cycle.
+     *
+     * Internal (test seam) so the guard can be pinned without opening a socket.
+     */
+    @Synchronized
+    internal fun recordFailureHttpCode(attemptGeneration: Int, httpCode: Int) {
+        if (attemptGeneration != generation) return
+        lastFailureHttpCode = httpCode
+    }
+
+    /** Test seam: the attempt counter, so a test can hold a stale generation. */
+    internal fun currentGeneration(): Int = generation
+
+    /**
+     * AUTH-1: called after [PairingManager.regenerateCode]. Any session that was
+     * authenticated with the OLD code must stop working immediately, so the live
+     * socket is dropped and — when a relay URL is configured — re-dialed with the
+     * new code. Returns the action taken so the UI can report it instead of
+     * silently claiming success.
+     */
+    @Synchronized
+    fun onPairingCodeRotated(): PairingRotationPolicy.Action {
+        val action = rotationPolicy.onCodeRotated(
+            savedUrl = serverUrl,
+            sessionActive = isConnected,
+            reconnectArmed = shouldReconnect
+        )
+        when (action) {
+            PairingRotationPolicy.Action.NONE -> Unit
+            PairingRotationPolicy.Action.DROP -> disconnect()
+            // connect() disconnects the superseded socket first, then dials with
+            // the code PairingManager holds *now*.
+            PairingRotationPolicy.Action.RECONNECT -> serverUrl?.let { connect(it) }
+        }
+        return action
     }
 
     @Synchronized
     fun disconnect() {
         shouldReconnect = false
+        cancelRevivalReconnect()
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectPending = false
@@ -158,8 +403,12 @@ object RelayClient {
                 }
                 Log.i(TAG, "WebSocket connected to ${buildWsUrl(serverUrl)}")
                 isConnected = true
-                // success resets the revival watchdog
-                prefs?.edit()?.putInt(KEY_FAILURES, 0)?.apply()
+                // A session that actually opened is the re-arm: reset the failure
+                // counter AND the fire budget, so a later unrelated outage is not
+                // ignored for the rest of the process lifetime.
+                prefs?.edit()?.putInt(KEY_FAILURES, 0)?.putInt(KEY_FIRES, 0)?.apply()
+                exhaustedNotified = false
+                lastFailureHttpCode = 0
                 // NOT a policy reset: the budget is only refilled once this
                 // session proves stable (see endSession), so a relay that
                 // accepts and instantly drops us can't retry forever.
@@ -193,8 +442,16 @@ object RelayClient {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (myGeneration != generation) return
                 val httpCode = response?.code ?: 0
+                // Guarded write, before the early return: see recordFailureHttpCode.
+                recordFailureHttpCode(myGeneration, httpCode)
+                if (myGeneration != generation) return
+                // Audited for F35 and deliberately left as-is: this is a transport
+                // failure, so `t.message` can carry the relay's host — which line 381
+                // already logs on purpose — and nothing from the device. It is also
+                // the text the user sees on the relay status line, where "Unable to
+                // resolve host" is the difference between a diagnosable failure and
+                // an opaque one.
                 val errorDetail = "Error: ${t.javaClass.simpleName}: ${t.message} (HTTP $httpCode)"
                 Log.e(TAG, "WebSocket failure: $errorDetail", t)
                 isConnected = false
@@ -252,7 +509,7 @@ object RelayClient {
         reconnectJob = activeScope.launch {
             Log.i(TAG, "Reconnecting in ${backoff}ms... (attempt $attempt/${reconnectPolicy.limit})")
             notifyStatus(false, "Reconnecting in ${backoff / 1000}s... (attempt $attempt/${reconnectPolicy.limit})")
-            delay(backoff)
+            backoffDelay(backoff)
             beginReconnectAttempt(url, code)
         }
     }
@@ -274,11 +531,13 @@ object RelayClient {
         // Retired listener => no endSession() for it; drop the clock so the
         // next session is measured from its own start, not this one's.
         sessionStartedNs = 0L
+        // F12: this attempt starts unclassified, exactly as connect() does.
+        lastFailureHttpCode = 0
         // Cancel the previous WebSocket before opening a new one, otherwise its
         // listener stays active and can fire out-of-order callbacks
         // (onOpen/onFailure) that set isConnected or push duplicate statuses.
         webSocket?.cancel()
-        doConnect(url, code)
+        connector(url, code)
     }
 
     /** A session that had opened is over — refill the budget only if it was stable. */
@@ -292,41 +551,77 @@ object RelayClient {
     /**
      * Termux revival watchdog: after repeated relay connection failures
      * (Termux stack likely dead), fire the RUN_COMMAND intent to restart
-     * the whole stack via start-zee.sh. Cooldown prevents loops.
+     * the whole stack. The cooldown bounds how often it fires and
+     * [WATCHDOG_MAX_FIRES] bounds how many times in total — without the cap a
+     * relay that is merely unreachable (wrong URL, rotated code, server down for
+     * the weekend) made an opt-in device run the script every cooldown forever.
      */
     private fun maybeFireTermuxRevival() {
         val p = prefs ?: return
         val enabled = p.getBoolean(KEY_REVIVAL_ENABLED, false)
         val failures = p.getInt(KEY_FAILURES, 0)
+        val fires = p.getInt(KEY_FIRES, 0)
         val lastFire = p.getLong(KEY_LAST_FIRE, 0L)
         val now = System.currentTimeMillis()
-        when (val d = revivalPolicy.onFailure(enabled, failures, lastFire, now)) {
+        val authFailure = lastFailureHttpCode == 401 || lastFailureHttpCode == 403
+        val decision = revivalPolicy.onFailure(enabled, failures, lastFire, now, fires, authFailure)
+        when (decision) {
             is RevivalPolicy.Decision.Wait -> {
-                p.edit().putInt(KEY_FAILURES, d.failures).apply()
-                if (d.failures > failures) {
-                    Log.i(TAG, "Revival watchdog: ${d.failures}/$WATCHDOG_FAILURES_TO_TRIGGER failures")
+                p.edit().putInt(KEY_FAILURES, decision.failures).apply()
+                if (decision.failures > failures) {
+                    Log.i(TAG, "Revival watchdog: ${decision.failures}/$WATCHDOG_FAILURES_TO_TRIGGER failures")
                 }
             }
             is RevivalPolicy.Decision.Fire -> {
-                p.edit().putInt(KEY_FAILURES, 0).putLong(KEY_LAST_FIRE, now).apply()
-                fireTermuxRestart()
+                p.edit()
+                    .putInt(KEY_FAILURES, 0)
+                    .putInt(KEY_FIRES, fires + 1)
+                    .putLong(KEY_LAST_FIRE, now)
+                    .apply()
+                fireTermuxRestart(fires + 1)
+            }
+            is RevivalPolicy.Decision.Exhausted -> {
+                if (!exhaustedNotified) {
+                    exhaustedNotified = true
+                    Log.w(
+                        TAG,
+                        "Revival watchdog spent its $WATCHDOG_MAX_FIRES-fire budget; " +
+                            "it will not fire again until a connection succeeds",
+                    )
+                    notifyStatus(
+                        false,
+                        "Revival stopped after $WATCHDOG_MAX_FIRES attempts — check the server URL " +
+                            "and pairing code, then tap Connect",
+                    )
+                }
             }
         }
     }
 
-    private fun fireTermuxRestart() {
+    /**
+     * Build the RUN_COMMAND intent. Kept separate from firing it so the action,
+     * the target component and the extras can be asserted in a unit test —
+     * `fireTermuxRestart` itself needs a Context, prefs and a real startService.
+     */
+    internal fun termuxRevivalIntent(
+        scriptPath: String = DEFAULT_REVIVAL_SCRIPT,
+    ): android.content.Intent =
+        android.content.Intent(TERMUX_RUN_COMMAND_ACTION).apply {
+            setClassName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
+            putExtra(EXTRA_RUN_COMMAND_PATH, scriptPath)
+            putExtra(EXTRA_RUN_COMMAND_BACKGROUND, true)
+            putExtra(EXTRA_RUN_COMMAND_SESSION_ACTION, 0)
+        }
+
+    private fun fireTermuxRestart(fireNumber: Int) {
         val ctx = appContext ?: return
         try {
-            val intent = android.content.Intent("com.termux.RUN_COMMAND").apply {
-                setClassName("com.termux", "com.termux.app.RunCommandService")
-                putExtra("com.termux.RUN_COMMAND_PATH",
-                    "/data/data/com.termux/files/home/.termux/boot/start-zee.sh")
-                putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
-                putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", 0)
-            }
-            ctx.startService(intent)
-            Log.i(TAG, "Termux revival: RUN_COMMAND fired (start-zee.sh)")
-            notifyStatus(false, "Stack unreachable — firing Termux revival…")
+            ctx.startService(termuxRevivalIntent())
+            Log.i(TAG, "Termux revival: RUN_COMMAND fired (attempt $fireNumber/$WATCHDOG_MAX_FIRES)")
+            notifyStatus(
+                false,
+                "Stack unreachable — firing Termux revival ($fireNumber/$WATCHDOG_MAX_FIRES)…",
+            )
             // The watchdog fired but the app itself must keep trying to
             // reconnect: without this the relay stays dark even after a
             // successful revival (review point: "fires but never reconnects").
@@ -340,35 +635,73 @@ object RelayClient {
         }
     }
 
-    private fun reconnectDelayed() {
+    internal fun reconnectDelayed() {
         try {
             val url = prefs?.getString(KEY_SERVER_URL, null)
-            val code = prefs?.getString(KEY_PAIRING_CODE, null)
+            // Read through PairingManager, not a cached copy: a code rotated while
+            // the watchdog was waiting must be the one presented (AUTH-1).
+            val code = pairingCode
             if (url.isNullOrBlank() || code.isNullOrBlank()) {
                 Log.w(TAG, "Delayed reconnect skipped: no saved server/code")
                 return
             }
-            scope?.launch {
-                kotlinx.coroutines.delay(30_000L)  // 30s later, bounded by the same cooldown
-                connect(url, code)
+            synchronized(this) {
+                // A second watchdog fire supersedes the reconnect already waiting.
+                revivalReconnectJob?.cancel()
+                // The only caller is the exhausted-budget path, which has just set
+                // shouldReconnect = false. The watchdog is deliberately scheduling
+                // another attempt, so re-arm the flag the guard below reads;
+                // otherwise F11's own check would cancel the reconnect the revival
+                // just asked for. disconnect() and connect() clear it again, which
+                // is what makes the guard mean "the user still wants this".
+                shouldReconnect = true
+                // revivalScope, not scope: see its doc. Launching on the
+                // per-connection scope made this coroutine cancel itself the instant
+                // it called connect().
+                revivalReconnectJob = revivalScope.launch {
+                    kotlinx.coroutines.delay(REVIVAL_RECONNECT_DELAY_MS)
+                    // Guard AND dial in one critical section (review F25).
+                    // disconnect() and connect() are both @Synchronized, so releasing
+                    // the monitor between checking shouldReconnect and dialling left a
+                    // window in which a user disconnect found no job left to cancel and
+                    // a flag nothing would re-read — and the reconnect went ahead
+                    // anyway. The monitor is reentrant, which is also what lets the
+                    // dial call connect(), and so cancel this very job, without
+                    // deadlocking (F9).
+                    // F32: the guard has to cover this coroutine, not just the flag.
+                    val self = coroutineContext[kotlinx.coroutines.Job]
+                    synchronized(this@RelayClient) {
+                        if (!revivalReconnectMayDial(self)) {
+                            Log.i(TAG, "Delayed reconnect skipped: no longer wanted when it woke")
+                        } else {
+                            // Clear our own handle before dialling: connect() cancels
+                            // revivalReconnectJob, and the reconnect must not be
+                            // cancelled by the connect() it makes (F9).
+                            revivalReconnectJob = null
+                            revivalConnector(url, code)
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Delayed reconnect not scheduled: $e")
+            // F35: `$e` interpolates toString(), which is `class: message`. Same
+            // rule as logMessageFailure — the class name is enough to diagnose.
+            Log.w(TAG, "Delayed reconnect not scheduled: ${e.javaClass.simpleName}")
         }
     }
 
-    private fun buildWsUrl(serverUrl: String): String {
-        val trimmed = serverUrl.trim().trimEnd('/')
-        val useTls = trimmed.startsWith("https://") || trimmed.startsWith("wss://")
-        var base = trimmed
-            .removePrefix("http://").removePrefix("https://")
-            .removePrefix("ws://").removePrefix("wss://")
-        if (!base.contains(":")) {
-            base = "$base:8766"
-        }
-        val scheme = if (useTls) "wss" else "ws"
-        if (BuildConfig.DEBUG) Log.d(TAG, "Built WebSocket URL: $scheme://$base/ws")
-        return "$scheme://$base/ws"
+    /**
+     * TRANS-1: the scheme decision lives in [RelayUrl] so it can be tested as a
+     * table. An explicit scheme always wins; a bare host keeps the plaintext
+     * `ws://` it has always dialled, because only the operator knows whether the
+     * relay is serving a certificate.
+     *
+     * Internal (test seam): `RelayClientBuildWsUrlTest` pins the delegation.
+     */
+    internal fun buildWsUrl(serverUrl: String): String {
+        val wsUrl = RelayUrl.build(serverUrl)
+        if (BuildConfig.DEBUG) Log.d(TAG, "Built WebSocket URL: $wsUrl")
+        return wsUrl
     }
 
     private suspend fun handleMessage(ws: WebSocket, text: String) {
@@ -405,13 +738,20 @@ object RelayClient {
             }
             ws.send(responseJson.toString())
         } catch (e: Exception) {
-            Log.e(TAG, "Error handling message: ${e.message}", e)
+            logMessageFailure(e)
             try {
                 val json = JsonParser.parseString(text).asJsonObject
                 val requestId = json.get("request_id")?.asString ?: ""
                 val errorResponse = JsonObject().apply {
                     addProperty("request_id", requestId)
-                    add("result", gson.toJsonTree(mapOf("error" to e.message)))
+                    // F26: the shared contract, not `e.message`. This catch is the
+                    // one 500 `dispatch` does not own — it wraps the JSON parse, the
+                    // request-id check and the /mic_file stream — and it answered
+                    // with the exception's message while BridgeRouter answered the
+                    // identical failure with errorBody(). A message can quote a
+                    // recipient, a file path or a host:port; a class name says
+                    // enough to diagnose and leaks nothing (L1).
+                    add("result", gson.toJsonTree(CommandDispatcher.errorBody(e)))
                     addProperty("status", 500)
                 }
                 ws.send(errorResponse.toString())
@@ -501,7 +841,8 @@ object RelayClient {
         }
     }
 
-    private fun buildStreamFrame(
+    /** Internal (test seam): pure binary frame builder, unit-tested directly. */
+    internal fun buildStreamFrame(
         requestId: String,
         payload: ByteArray,
         payloadLength: Int,
@@ -534,6 +875,34 @@ object RelayClient {
             addProperty("status", status)
         }
         ws.send(response.toString())
+    }
+
+    /**
+     * How a message-handling failure is logged (review F35).
+     *
+     * The class name, and no throwable. `Log.e(tag, msg, tr)` appends
+     * `Log.getStackTraceString(tr)`, whose first line is `class: message`, so passing
+     * the throwable would put the message back into logcat however the text is
+     * worded — and the message is the problem, not the interpolation: this catch
+     * wraps the JSON parse, the `request_id` check and the `/mic_file` stream, and a
+     * `JsonSyntaxException` from a malformed command can quote the command, which for
+     * `/send_sms` contains the recipient. AGENTS.md keeps phone numbers, recipients
+     * and location out of logs as well as out of responses, and logcat is not
+     * private: a bug report captures it, and READ_LOGS is readable by any app on an
+     * older device.
+     *
+     * The cost is the stack trace. The class name is exactly what `errorBody` already
+     * hands the caller (F26), it is enough to locate the throw, and a recipient in
+     * logcat is not a price worth paying for line numbers.
+     *
+     * Internal (test seam): `RelayClientLogRedactionTest` reads the line back through
+     * Robolectric's `ShadowLog`, including the absence of an attached throwable.
+     */
+    internal fun logMessageFailure(cause: Throwable) {
+        Log.e(
+            TAG,
+            "Error handling message: ${CommandDispatcher.errorBody(cause).getValue("error")}",
+        )
     }
 
     private fun notifyStatus(connected: Boolean, message: String) {
